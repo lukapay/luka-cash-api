@@ -189,7 +189,10 @@ async function portalEligibility(r: Request) {
   const rifEmpresa = b.rif != null && String(b.rif).trim() !== "" ? normalizarRif(b.rif) : null;
   if (b.rif != null && String(b.rif).trim() !== "" && !rifEmpresa) return jsonResponse(r, { error: "datos_invalidos", campo: "rif", mensaje: "RIF no válido." }, 400);
   const elegible = rifEmpresa ? rifs.some((x) => x.rif === rifEmpresa) : rifs.length > 0;
-  return jsonResponse(r, { elegible, afiliado: af?.estado === "activa", rif: af?.estado === "activa" ? af.rif : null, rifs });
+  // Owner 19-nov (opción A): con candidatos (rif y/o rifs), solo es afiliado si el RIF de la afiliación es uno de ellos;
+  // sin candidatos se mantiene lo de antes (la app no manda RIF).
+  const afiliado = af?.estado === "activa" && (candidatos.length === 0 || candidatos.includes(normalizarRif(af.rif) ?? af.rif));
+  return jsonResponse(r, { elegible, afiliado, rif: afiliado ? af!.rif : null, rifs });
 }
 
 async function handoffCreate(r: Request) {
