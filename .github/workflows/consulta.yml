@@ -1,0 +1,54 @@
+# Consulta de SOLO LECTURA a la base de producción (abuso y seguridad). Este repo es público:
+# el resultado NUNCA se imprime; se cifra con deploy/consulta.pub.pem y se guarda como artefacto.
+# Solo la llave privada que vive fuera del repo lo abre (scripts/leer-consulta.sh).
+name: consulta
+on:
+  workflow_dispatch:
+    inputs:
+      consulta:
+        description: "codigos | eventos | por_ip"
+        type: choice
+        options: [codigos, eventos, por_ip]
+        default: codigos
+      horas:
+        description: "Ventana hacia atrás, en horas (1 a 720)"
+        type: string
+        default: "24"
+permissions:
+  contents: read
+jobs:
+  consulta:
+    runs-on: ubuntu-24.04
+    environment: produccion
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validar
+        env:
+          HORAS: ${{ inputs.horas }}
+        run: '[[ "$HORAS" =~ ^[0-9]{1,3}$ ]] && (( HORAS >= 1 && HORAS <= 720 )) || { echo "horas fuera de rango"; exit 1; }'
+      - name: Llave SSH
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519 && chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+      - name: Consultar y cifrar
+        env:
+          H: "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}"
+          CONSULTA: ${{ inputs.consulta }}
+          HORAS: ${{ inputs.horas }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p out
+          ssh "$H" "set -a; . /etc/luka-cash/env; set +a; CONSULTA=$CONSULTA HORAS=$HORAS node /opt/luka-cash/api/current/dist/consulta.js" > plano.json
+          export S="$(openssl rand -hex 32)"
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:S -in plano.json -out out/datos.enc
+          printf %s "$S" | openssl pkeyutl -encrypt -pubin -inkey deploy/consulta.pub.pem -pkeyopt rsa_padding_mode:oaep -out out/llave.enc
+          unset S
+          shred -u plano.json
+          echo "cifrado: $(wc -c < out/datos.enc) bytes"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: consulta
+          path: out/
+          retention-days: 1
