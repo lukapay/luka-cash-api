@@ -15,6 +15,7 @@ import {
   TIPOS_REQUISITO, validarArchivo, validarOrdenPago, type EstadoPago,
 } from "./luka/payments";
 import { cuerpoVera, limpiarEntradaVera, nombreVera } from "./luka/vera-remota";
+import { verificarTurnstile } from "./lib/turnstile";
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Row = Record<string, any>;
@@ -27,6 +28,11 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const GENERIC_OK = { enviado: true, mensaje: "Si el correo tiene Luka Cash, te enviamos un código." };
 const SIN_INVITACION = { enviado: false, sin_invitacion: true, mensaje: "Por ahora el acceso es por invitación." };
 const LIMITE_CONSULTAS_IP = 10;
+/* 18-dic-2026, rastreo automático: un robot pidió códigos con correos reales (los límites eran por correo) y registró
+ * interesados falsos. Una persona pide uno o dos códigos y se registra una vez. */
+const LIMITE_CODIGOS_IP = 5;          // códigos enviados por IP y hora, a cualquier correo
+const LIMITE_FALLOS_IP = 10;          // códigos incorrectos por IP y hora, sumando todos los correos
+const ROBOT = { error: "verificacion_robot", mensaje: "No pudimos comprobar que eres una persona. Recarga la página e intenta de nuevo." };
 
 /* ---------- utilidades ---------- */
 export async function sha256(input: string): Promise<string> {
@@ -274,6 +280,12 @@ async function codeSend(r: Request) {
     proposito = "entrar";
     if (!EMAIL_RE.test(email) || email.length > 254) return bad(r, "correo_invalido", "Escribe un correo válido.");
     const ip = clientIp(r);
+    const humano = await verificarTurnstile(b.turnstile, ip);
+    if (!humano.ok) {
+      await logEvent(r, "robot_bloqueado", null, { ruta: "code-send", motivo: humano.motivo });
+      return jsonResponse(r, ROBOT, 403);
+    }
+    if (humano.omitido === "cloudflare_no_responde") await logEvent(r, "turnstile_no_disponible", null, { ruta: "code-send" });
     if (ip && (await contarEventos("codigo_sin_afiliacion", "ip", [ip], 3600_000)) >= LIMITE_CONSULTAS_IP) {
       return bad(r, "limite_consultas", "Hiciste muchas consultas. Intenta de nuevo en una hora.", 429);
     }
@@ -290,6 +302,11 @@ async function codeSend(r: Request) {
     }
   }
 
+  const ipEnvio = clientIp(r);
+  if (ipEnvio && (await contarEventos("codigo_enviado", "ip", [ipEnvio], 3600_000)) >= LIMITE_CODIGOS_IP) {
+    await logEvent(r, "limite_codigos_ip", affiliationId, {});
+    return bad(r, "limite_hora", "Pediste muchos códigos. Intenta de nuevo en una hora.", 429);
+  }
   const recent = await sql()`select created_at from luka_cash.luka_cash_codes where email = ${email} and created_at >= ${new Date(Date.now() - 3600_000)} order by created_at desc`;
   if (recent.length >= 5) return bad(r, "limite_hora", "Pediste muchos códigos. Intenta de nuevo en una hora.", 429);
   if (recent[0] && Date.now() - new Date(recent[0].created_at).getTime() < 60_000) return bad(r, "limite_minuto", "Espera un minuto antes de pedir otro código.", 429);
@@ -320,6 +337,10 @@ async function codeVerify(r: Request) {
   const codigo = String(b.codigo ?? "");
   const proposito = b.proposito === "activar" ? "activar" : "entrar";
   if (!/^\d{5}$/.test(codigo)) return bad(r, "incorrecto", "El código tiene 5 dígitos.");
+  const ipFallos = clientIp(r);
+  if (ipFallos && (await contarEventos("codigo_incorrecto", "ip", [ipFallos], 3600_000)) >= LIMITE_FALLOS_IP) {
+    return bad(r, "limite_intentos", "Hiciste muchos intentos. Intenta de nuevo en una hora.", 429);
+  }
 
   let email: string, af: Row | undefined;
   if (b.handoff_ticket) {
@@ -372,7 +393,7 @@ async function codeVerify(r: Request) {
 }
 
 /* ---------- pre-onboarding de interesados (proveedores y comercios; el registro completo es en Luka) ---------- */
-const LIMITE_PREONBOARDING_IP = 10;
+const LIMITE_PREONBOARDING_IP = 3;   // 18-dic: era 10; una persona se registra una vez
 
 /** WhatsApp en E.164. Venezuela (+58): móvil 4xx de 10 dígitos. Resto: de 8 a 15 dígitos. */
 export function whatsappValido(w: string): boolean {
@@ -440,7 +461,14 @@ async function preonboarding(r: Request) {
   if (ip && (await contarEventos("preonboarding", "ip", [ip], 3600_000)) >= LIMITE_PREONBOARDING_IP) {
     return bad(r, "limite", "Hiciste muchos envíos. Intenta de nuevo en una hora.", 429);
   }
-  const v = validarPreonboarding(await readJson(r));
+  const cuerpo = await readJson(r);
+  const humano = await verificarTurnstile(cuerpo.turnstile, ip);
+  if (!humano.ok) {
+    await logEvent(r, "robot_bloqueado", null, { ruta: "preonboarding", motivo: humano.motivo });
+    return jsonResponse(r, ROBOT, 403);
+  }
+  if (humano.omitido === "cloudflare_no_responde") await logEvent(r, "turnstile_no_disponible", null, { ruta: "preonboarding" });
+  const v = validarPreonboarding(cuerpo);
   if ("error" in v) {
     if (v.error === "sin_aceptacion") return bad(r, "sin_aceptacion", "Debes aceptar la política de privacidad.");
     return jsonResponse(r, { error: "datos_invalidos", campo: v.campo, mensaje: MENSAJE_CAMPO[v.campo ?? ""] ?? "Revisa los datos." }, 400);
