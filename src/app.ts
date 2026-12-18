@@ -5,10 +5,19 @@ import path from "node:path";
 import { Hono } from "hono";
 import { corsHeaders, isAllowedOrigin, jsonResponse } from "./cors";
 import { ALLOWED_ORIGINS } from "./config";
-import { HANDLERS } from "./handlers";
+import { clientIp, HANDLERS } from "./handlers";
 import { isBlockedPortalOrigin } from "./luka/portal";
 
 export const app = new Hono();
+
+// IPs bloqueadas por ataque confirmado (docs del incidente del 18-dic-2026: rastreo automatizado desde Oracle Cloud
+// São Paulo contra Luka Cash, el dashboard y somosluka.com). Responde 403 sin tocar la base ni el correo.
+export const IPS_BLOQUEADAS = new Set(["144.22.187.219"]);
+app.use("*", async (c, next) => {
+  const ip = clientIp(c.req.raw);
+  if (ip && IPS_BLOQUEADAS.has(ip)) return new Response(null, { status: 403 });
+  await next();
+});
 
 // Isotipo del correo del código: lo sirve la API para no depender de la web (Gmail necesita https y PNG).
 const ISOTIPO = (() => {
